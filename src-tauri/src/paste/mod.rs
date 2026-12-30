@@ -1,4 +1,6 @@
-//! OS focus checks and paste shortcuts. No application text is read through accessibility.
+//! OS focus checks and paste shortcuts. No application text is read.
+use crate::message::Message;
+
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "windows")]
@@ -25,6 +27,7 @@ pub enum Foreground {
 #[derive(Debug, PartialEq, Eq)]
 pub enum PasteResult {
     Sent,
+    #[cfg(target_os = "windows")]
     NoInput,
     FocusChanged,
     #[cfg(target_os = "macos")]
@@ -33,15 +36,17 @@ pub enum PasteResult {
 }
 
 impl PasteResult {
-    pub fn message(&self) -> &'static str {
-        match self {
-            Self::Sent => "已复制并粘贴",
-            Self::NoInput => "已复制；未检测到可编辑的输入框，可手动粘贴",
-            Self::FocusChanged => "已复制；输入窗口已切换，请手动粘贴",
+    /// What the user should know when the paste did not happen.
+    pub fn notice(&self) -> Option<Message> {
+        Some(match self {
+            Self::Sent => return None,
+            #[cfg(target_os = "windows")]
+            Self::NoInput => Message::PasteNoInput,
+            Self::FocusChanged => Message::PasteFocusChanged,
             #[cfg(target_os = "macos")]
-            Self::MissingPermission => "已复制；请先允许辅助功能权限以自动粘贴",
-            Self::Failed => "已复制；目标应用未能接收自动粘贴，可手动粘贴",
-        }
+            Self::MissingPermission => Message::PasteNoPermission,
+            Self::Failed => Message::PasteFailed,
+        })
     }
 }
 
@@ -54,7 +59,7 @@ mod unsupported {
     pub fn available() -> bool {
         false
     }
-    pub fn request_permission() -> bool {
+    pub fn request_permission(_identifier: &str) -> bool {
         false
     }
     pub fn send(_target: Target, _still_current: impl Fn() -> bool) -> PasteResult {

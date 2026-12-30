@@ -24,7 +24,7 @@ use windows::Win32::{
 pub fn available() -> bool {
     true
 }
-pub fn request_permission() -> bool {
+pub fn request_permission(_identifier: &str) -> bool {
     true
 }
 

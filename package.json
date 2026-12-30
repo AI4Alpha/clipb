@@ -1,6 +1,7 @@
 {
   "name": "clipb",
   "version": "0.1.0",
+  "license": "MIT",
   "private": true,
   "type": "module",
   "scripts": {
@@ -10,9 +11,10 @@
     "tauri": "tauri",
     "desktop": "tauri dev",
     "desktop:build": "tauri build",
+    "desktop:dmg": "bash scripts/make-dmg.sh",
     "test": "cargo test --manifest-path src-tauri/Cargo.toml --locked",
     "test:ui": "playwright test",
-    "format": "prettier --write src tests *.ts *.json .github/workflows/*.yml README.md"
+    "format": "prettier --write src tests *.ts *.json .github/workflows/*.yml *.md"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.10.1",
@@ -29,5 +31,8 @@
     "prettier": "^3.9.9",
     "typescript": "~5.8.3",
     "vite": "^6.4.3"
+  },
+  "optionalDependencies": {
+    "appdmg": "^0.6.6"
   }
 }

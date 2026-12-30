@@ -40,6 +40,283 @@ pub fn is_concealed() -> bool {
     false
 }
 
+/// Larger pictures are skipped, like oversized text.
+const MAX_IMAGE_BYTES: usize = 50 * 1024 * 1024;
+const THUMBNAIL_SIZE: (u32, u32) = (240, 120);
+
+/// Longer formatting is dropped while the text itself is kept.
+const MAX_FORMAT_BYTES: usize = 5 * 1024 * 1024;
+
+/// Fonts, colors and layout that came with a text. Kept as raw bytes and never rendered.
+#[derive(Debug, Default, PartialEq)]
+pub struct Format {
+    pub html: Option<Vec<u8>>,
+    pub rtf: Option<Vec<u8>>,
+}
+
+/// What one copy put on the clipboard, in the form Clipb keeps it.
+pub enum Clip {
+    Text(String, Format),
+    /// Paths only; file contents are never read.
+    Files(Vec<String>),
+    Image(RawImage),
+}
+
+/// Image data as the OS handed it over. Encoding is slow, so it happens later.
+pub enum RawImage {
+    #[cfg(target_os = "macos")]
+    Png(Vec<u8>),
+    #[cfg(target_os = "macos")]
+    Tiff(Vec<u8>),
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
+    Pixels(arboard::ImageData<'static>),
+}
+
+pub struct StoredImage {
+    pub png: Vec<u8>,
+    pub thumbnail: Vec<u8>,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Files win over text (file managers also offer the name as text), and text wins over
+/// images (spreadsheets and editors also offer a picture of the copied text).
+pub fn read(
+    clipboard: &mut arboard::Clipboard,
+    keep_format: bool,
+) -> Result<Option<Clip>, arboard::Error> {
+    use arboard::Error::{ClipboardOccupied, ContentNotAvailable, ConversionFailure};
+    match clipboard.get().file_list() {
+        Ok(files) if !files.is_empty() => {
+            return Ok(Some(Clip::Files(
+                files
+                    .iter()
+                    .map(|path| path.to_string_lossy().into_owned())
+                    .collect(),
+            )));
+        }
+        Err(ClipboardOccupied) => return Err(ClipboardOccupied),
+        _ => {}
+    }
+    match clipboard.get_text() {
+        Ok(text) if !text.trim().is_empty() => {
+            let format = if keep_format {
+                read_format(clipboard)
+            } else {
+                Format::default()
+            };
+            return Ok(Some(Clip::Text(text, format)));
+        }
+        Ok(_) | Err(ContentNotAvailable | ConversionFailure) => {}
+        Err(error) => return Err(error),
+    }
+    #[cfg(target_os = "macos")]
+    return Ok(read_native_image().map(Clip::Image));
+    #[cfg(not(target_os = "macos"))]
+    match clipboard.get_image() {
+        Ok(pixels) => Ok(Some(Clip::Image(RawImage::Pixels(pixels)))),
+        Err(ContentNotAvailable | ConversionFailure) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn read_format(_clipboard: &mut arboard::Clipboard) -> Format {
+    use objc2_app_kit::{NSPasteboard, NSPasteboardTypeHTML, NSPasteboardTypeRTF};
+    objc2::rc::autoreleasepool(|_| {
+        let pasteboard = NSPasteboard::generalPasteboard();
+        let read = |kind| {
+            pasteboard
+                .dataForType(kind)
+                .filter(|data| !data.is_empty() && data.len() <= MAX_FORMAT_BYTES)
+                .map(|data| data.to_vec())
+        };
+        let rtf = read(unsafe { NSPasteboardTypeRTF });
+        let html =
+            read(unsafe { NSPasteboardTypeHTML }).or_else(|| rtf.as_deref().and_then(rtf_to_html));
+        Format { html, rtf }
+    })
+}
+
+/// Some Mac apps only offer RTF. The list and web-based editors need HTML.
+#[cfg(target_os = "macos")]
+fn rtf_to_html(rtf: &[u8]) -> Option<Vec<u8>> {
+    use objc2::{runtime::AnyObject, AnyThread};
+    use objc2_app_kit::{
+        NSAttributedStringAppKitDocumentFormats, NSAttributedStringDocumentFormats,
+        NSDocumentTypeDocumentAttribute, NSHTMLTextDocumentType,
+    };
+    use objc2_foundation::{NSAttributedString, NSData, NSDictionary, NSRange};
+    objc2::rc::autoreleasepool(|_| unsafe {
+        let text = NSAttributedString::initWithRTF_documentAttributes(
+            NSAttributedString::alloc(),
+            &NSData::with_bytes(rtf),
+            None,
+        )?;
+        let kind: &AnyObject = NSHTMLTextDocumentType.as_ref();
+        let options = NSDictionary::from_slices(&[NSDocumentTypeDocumentAttribute], &[kind]);
+        text.dataFromRange_documentAttributes_error(NSRange::new(0, text.length()), &options)
+            .ok()
+            .map(|html| html.to_vec())
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+fn read_format(clipboard: &mut arboard::Clipboard) -> Format {
+    Format {
+        html: clipboard
+            .get()
+            .html()
+            .ok()
+            .filter(|html| !html.is_empty() && html.len() <= MAX_FORMAT_BYTES)
+            .map(String::into_bytes),
+        rtf: None,
+    }
+}
+
+/// Offers the plain text together with its formatting; the target app picks one.
+#[cfg(target_os = "macos")]
+pub fn write_formatted(_clipboard: &mut arboard::Clipboard, text: &str, format: &Format) -> bool {
+    use objc2_app_kit::{
+        NSPasteboard, NSPasteboardTypeHTML, NSPasteboardTypeRTF, NSPasteboardTypeString,
+    };
+    use objc2_foundation::{NSData, NSString};
+    objc2::rc::autoreleasepool(|_| {
+        let pasteboard = NSPasteboard::generalPasteboard();
+        pasteboard.clearContents();
+        let write = |data: &Option<Vec<u8>>, kind| {
+            data.as_ref().is_none_or(|data| {
+                pasteboard.setData_forType(Some(&NSData::with_bytes(data)), kind)
+            })
+        };
+        pasteboard.setString_forType(&NSString::from_str(text), unsafe { NSPasteboardTypeString })
+            && write(&format.html, unsafe { NSPasteboardTypeHTML })
+            && write(&format.rtf, unsafe { NSPasteboardTypeRTF })
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn write_formatted(clipboard: &mut arboard::Clipboard, text: &str, format: &Format) -> bool {
+    match &format.html {
+        Some(html) => clipboard
+            .set()
+            .html(String::from_utf8_lossy(html), Some(text.into()))
+            .is_ok(),
+        None => clipboard.set_text(text).is_ok(),
+    }
+}
+
+/// The original data keeps its resolution, which decoding to pixels would lose.
+#[cfg(target_os = "macos")]
+fn read_native_image() -> Option<RawImage> {
+    objc2::rc::autoreleasepool(|_| {
+        let pasteboard = objc2_app_kit::NSPasteboard::generalPasteboard();
+        let png = pasteboard.dataForType(unsafe { objc2_app_kit::NSPasteboardTypePNG });
+        if let Some(png) = png {
+            return Some(RawImage::Png(png.to_vec()));
+        }
+        pasteboard
+            .dataForType(unsafe { objc2_app_kit::NSPasteboardTypeTIFF })
+            .map(|tiff| RawImage::Tiff(tiff.to_vec()))
+    })
+}
+
+/// AppKit reads every TIFF variant that Mac apps put on the clipboard.
+#[cfg(target_os = "macos")]
+fn tiff_to_png(tiff: &[u8]) -> Option<Vec<u8>> {
+    use objc2_app_kit::{NSBitmapImageFileType, NSBitmapImageRep};
+    objc2::rc::autoreleasepool(|_| {
+        let data = objc2_foundation::NSData::with_bytes(tiff);
+        let bitmap = NSBitmapImageRep::imageRepWithData(&data)?;
+        let options = objc2_foundation::NSDictionary::new();
+        unsafe { bitmap.representationUsingType_properties(NSBitmapImageFileType::PNG, &options) }
+            .map(|png| png.to_vec())
+    })
+}
+
+/// `None` when the picture is unreadable or too large to keep.
+pub fn encode(raw: RawImage) -> Option<StoredImage> {
+    use image::{codecs::png, DynamicImage, ImageFormat};
+    #[cfg(target_os = "macos")]
+    let raw = match raw {
+        RawImage::Tiff(tiff) => RawImage::Png(tiff_to_png(&tiff)?),
+        raw => raw,
+    };
+    let (png, picture) = match raw {
+        #[cfg(target_os = "macos")]
+        RawImage::Tiff(_) => return None,
+        #[cfg(target_os = "macos")]
+        RawImage::Png(png) => {
+            if png.len() > MAX_IMAGE_BYTES {
+                return None;
+            }
+            let picture = image::load_from_memory_with_format(&png, ImageFormat::Png).ok()?;
+            (png, picture)
+        }
+        RawImage::Pixels(pixels) => {
+            let picture = DynamicImage::ImageRgba8(image::RgbaImage::from_raw(
+                pixels.width.try_into().ok()?,
+                pixels.height.try_into().ok()?,
+                pixels.bytes.into_owned(),
+            )?);
+            let mut png = Vec::new();
+            picture
+                .write_with_encoder(png::PngEncoder::new_with_quality(
+                    &mut png,
+                    png::CompressionType::Fast,
+                    png::FilterType::Adaptive,
+                ))
+                .ok()?;
+            (png, picture)
+        }
+    };
+    if png.len() > MAX_IMAGE_BYTES {
+        return None;
+    }
+    let (width, height) = (picture.width(), picture.height());
+    let small = if width > THUMBNAIL_SIZE.0 || height > THUMBNAIL_SIZE.1 {
+        picture.thumbnail(THUMBNAIL_SIZE.0, THUMBNAIL_SIZE.1)
+    } else {
+        picture
+    };
+    let mut thumbnail = Vec::new();
+    DynamicImage::ImageRgba8(small.into_rgba8())
+        .write_to(&mut std::io::Cursor::new(&mut thumbnail), ImageFormat::Png)
+        .ok()?;
+    Some(StoredImage {
+        png,
+        thumbnail,
+        width,
+        height,
+    })
+}
+
+#[cfg(target_os = "macos")]
+pub fn write_png(_clipboard: &mut arboard::Clipboard, png: &[u8]) -> bool {
+    objc2::rc::autoreleasepool(|_| {
+        let pasteboard = objc2_app_kit::NSPasteboard::generalPasteboard();
+        pasteboard.clearContents();
+        pasteboard.setData_forType(Some(&objc2_foundation::NSData::with_bytes(png)), unsafe {
+            objc2_app_kit::NSPasteboardTypePNG
+        })
+    })
+}
+
+#[cfg(not(target_os = "macos"))]
+pub fn write_png(clipboard: &mut arboard::Clipboard, png: &[u8]) -> bool {
+    let Ok(picture) = image::load_from_memory_with_format(png, image::ImageFormat::Png) else {
+        return false;
+    };
+    let pixels = picture.into_rgba8();
+    clipboard
+        .set_image(arboard::ImageData {
+            width: pixels.width() as usize,
+            height: pixels.height() as usize,
+            bytes: pixels.into_raw().into(),
+        })
+        .is_ok()
+}
+
 #[derive(Default)]
 pub struct CaptureTracker {
     revision: Option<i64>,
@@ -81,5 +358,30 @@ mod tests {
         tracker.accept(Some(12), None);
         assert!(!tracker.changed(Some(12)));
         assert!(tracker.changed(Some(13)));
+    }
+
+    #[test]
+    fn images_get_a_small_thumbnail_and_keep_their_size() {
+        let raw = RawImage::Pixels(arboard::ImageData {
+            width: 960,
+            height: 240,
+            bytes: vec![200; 960 * 240 * 4].into(),
+        });
+        let stored = encode(raw).unwrap();
+        assert_eq!((stored.width, stored.height), (960, 240));
+        let full = image::load_from_memory(&stored.png).unwrap();
+        assert_eq!((full.width(), full.height()), (960, 240));
+        let small = image::load_from_memory(&stored.thumbnail).unwrap();
+        assert_eq!((small.width(), small.height()), (240, 60));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn rtf_becomes_html_with_the_same_text_and_styles() {
+        let rtf = br"{\rtf1\ansi{\fonttbl\f0 Helvetica;}\f0 plain {\b strong} \u20013?}";
+        let html = String::from_utf8(rtf_to_html(rtf).unwrap()).unwrap();
+        assert!(html.contains("<b>strong</b>"), "{html}");
+        assert!(html.contains('中'), "{html}");
+        assert!(rtf_to_html(b"not rtf").is_none_or(|html| !html.is_empty()));
     }
 }

@@ -1,149 +1,199 @@
-use crate::{lock, AppState};
+//! The menu bar icon and the small history panel it opens on either click.
+use crate::{lock, remember_target, AppState};
+use std::{
+    sync::Mutex,
+    time::{Duration, Instant},
+};
 use tauri::{
-    menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem},
-    Manager,
+    tray::{MouseButton, MouseButtonState, TrayIcon, TrayIconEvent},
+    Emitter, Manager,
 };
 
-const PREVIEW_CHARS: usize = 45;
+pub const PANEL: &str = "tray";
+/// Matches the window size in tauri.conf.json.
+const PANEL_SIZE: (f64, f64) = (300.0, 524.0);
+const PANEL_GAP: f64 = 4.0;
 
-fn label(preview: &str) -> String {
-    let single_line = preview.split_whitespace().collect::<Vec<_>>().join(" ");
-    let mut chars = single_line.chars().filter(|c| !c.is_control());
-    let mut label: String = chars.by_ref().take(PREVIEW_CHARS).collect();
-    if chars.next().is_some() {
-        label.push('…');
-    }
-    // Native menu implementations interpret a single & as a mnemonic.
-    label.replace('&', "&&")
+#[derive(Default)]
+pub struct PanelState(Mutex<Panel>);
+
+#[derive(Default)]
+struct Panel {
+    hidden_at: Option<Instant>,
+    /// The panel was open when the icon was pressed, so this click closes it.
+    closing: bool,
 }
 
-pub fn build(app: &tauri::AppHandle) -> Result<Menu<tauri::Wry>, Box<dyn std::error::Error>> {
-    let state = app.state::<AppState>();
-    let engine = lock(&state).map_err(std::io::Error::other)?;
-    let recent = engine.store.recent_for_tray()?;
-    let paused = engine.paused;
-    let auto_paste = engine.auto_paste;
-    let paste_available = engine.paste_available;
-    let notice = engine.paste_notice.clone();
-    drop(engine);
+/// Free of words, so the only native text needs no translation.
+pub fn tooltip(paused: bool) -> &'static str {
+    if paused {
+        "Clipb ⏸"
+    } else {
+        "Clipb"
+    }
+}
 
-    let menu = Menu::new(app)?;
-    let title = format!(
-        "最近 {} 条 · 点击复制{}",
-        recent.len(),
-        if auto_paste && paste_available {
-            "并粘贴"
-        } else {
-            ""
+pub fn hide_panel(app: &tauri::AppHandle) {
+    let Some(window) = app.get_webview_window(PANEL) else {
+        return;
+    };
+    if window.is_visible().unwrap_or(false) && window.hide().is_ok() {
+        if let Ok(mut panel) = app.state::<PanelState>().0.lock() {
+            panel.hidden_at = Some(Instant::now());
         }
-    );
-    menu.append(&MenuItem::with_id(
-        app,
-        "history-title",
-        title,
-        false,
-        None::<&str>,
-    )?)?;
-    menu.append(&PredefinedMenuItem::separator(app)?)?;
-    if recent.is_empty() {
-        menu.append(&MenuItem::with_id(
-            app,
-            "history-empty",
-            "暂无历史，复制一段文字试试",
-            false,
-            None::<&str>,
-        )?)?;
     }
-    for (index, item) in recent.iter().enumerate() {
-        menu.append(&MenuItem::with_id(
-            app,
-            format!("history:{}", item.id),
-            format!("{}.  {}", index + 1, label(&item.preview)),
-            true,
-            None::<&str>,
-        )?)?;
-    }
-    menu.append(&PredefinedMenuItem::separator(app)?)?;
-    if let Some(notice) = notice {
-        menu.append(&MenuItem::with_id(
-            app,
-            "paste-notice",
-            notice,
-            false,
-            None::<&str>,
-        )?)?;
-    }
-    menu.append(&MenuItem::with_id(
-        app,
-        "show",
-        "打开 Clipb · 搜索全部历史",
-        true,
-        None::<&str>,
-    )?)?;
-    menu.append(&CheckMenuItem::with_id(
-        app,
-        "auto-paste",
-        "选中后自动粘贴",
-        true,
-        auto_paste,
-        None::<&str>,
-    )?)?;
-    if cfg!(target_os = "macos") && !paste_available {
-        menu.append(&MenuItem::with_id(
-            app,
-            "paste-permission",
-            "允许自动粘贴（辅助功能权限）…",
-            true,
-            None::<&str>,
-        )?)?;
-    }
-    menu.append(&MenuItem::with_id(
-        app,
-        "pause",
-        if paused {
-            "继续记录"
-        } else {
-            "暂停记录"
-        },
-        true,
-        None::<&str>,
-    )?)?;
-    menu.append(&PredefinedMenuItem::separator(app)?)?;
-    menu.append(&MenuItem::with_id(
-        app,
-        "quit",
-        "退出 Clipb",
-        true,
-        None::<&str>,
-    )?)?;
-    Ok(menu)
 }
 
-pub fn refresh(app: &tauri::AppHandle) {
-    let handle = app.clone();
-    let _ = app.run_on_main_thread(move || {
-        let Some(tray) = handle.tray_by_id("main") else {
-            return;
+/// A screen area in logical units.
+#[derive(Clone, Copy)]
+struct Area {
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+}
+
+impl Area {
+    fn center(self) -> (f64, f64) {
+        (self.x + self.width / 2.0, self.y + self.height / 2.0)
+    }
+    fn contains(self, (x, y): (f64, f64)) -> bool {
+        x >= self.x && x < self.x + self.width && y >= self.y && y < self.y + self.height
+    }
+}
+
+/// Centers the panel on the icon, below a top menu bar or above a bottom taskbar,
+/// without leaving the screen.
+fn panel_origin(icon: Area, screen: Area) -> (f64, f64) {
+    let (width, height) = PANEL_SIZE;
+    let left = screen.x + PANEL_GAP;
+    let right = (screen.x + screen.width - width - PANEL_GAP).max(left);
+    let x = (icon.center().0 - width / 2.0).clamp(left, right);
+    let y = if icon.center().1 < screen.center().1 {
+        icon.y + icon.height + PANEL_GAP
+    } else {
+        icon.y - height - PANEL_GAP
+    };
+    (x, y)
+}
+
+fn place_panel(window: &tauri::WebviewWindow, rect: tauri::Rect) -> tauri::Result<()> {
+    for monitor in window.available_monitors()? {
+        // Each display reports physical units in its own scale, so compare per display.
+        let scale = monitor.scale_factor();
+        let position = rect.position.to_logical::<f64>(scale);
+        let size = rect.size.to_logical::<f64>(scale);
+        let icon = Area {
+            x: position.x,
+            y: position.y,
+            width: size.width,
+            height: size.height,
         };
-        match build(&handle) {
-            Ok(menu) => {
-                let _ = tray.set_menu(Some(menu));
+        let position = monitor.position().to_logical::<f64>(scale);
+        let size = monitor.size().to_logical::<f64>(scale);
+        let screen = Area {
+            x: position.x,
+            y: position.y,
+            width: size.width,
+            height: size.height,
+        };
+        if screen.contains(icon.center()) {
+            let (x, y) = panel_origin(icon, screen);
+            let origin = tauri::LogicalPosition::new(x, y);
+            return if cfg!(target_os = "macos") {
+                window.set_position(origin)
+            } else {
+                window.set_position(origin.to_physical::<f64>(scale))
+            };
+        }
+    }
+    Ok(())
+}
+
+fn show_panel(app: &tauri::AppHandle, rect: tauri::Rect) -> tauri::Result<()> {
+    let Some(window) = app.get_webview_window(PANEL) else {
+        return Ok(());
+    };
+    place_panel(&window, rect)?;
+    #[cfg(target_os = "macos")]
+    app.show()?;
+    window.show()?;
+    window.set_focus()?;
+    window.emit("panel-opened", ())
+}
+
+pub fn on_event(tray: &TrayIcon, event: TrayIconEvent) {
+    let TrayIconEvent::Click {
+        button: MouseButton::Left | MouseButton::Right,
+        button_state,
+        rect,
+        ..
+    } = event
+    else {
+        return;
+    };
+    let app = tray.app_handle();
+    match button_state {
+        MouseButtonState::Down => {
+            if let Ok(mut engine) = lock(&app.state::<AppState>()) {
+                remember_target(&mut engine);
             }
-            Err(_) => {
-                let _ = tray.set_tooltip(Some("Clipb · 历史菜单更新失败，可打开主窗口重试"));
+            let visible = app
+                .get_webview_window(PANEL)
+                .is_some_and(|window| window.is_visible().unwrap_or(false));
+            if let Ok(mut panel) = app.state::<PanelState>().0.lock() {
+                // Pressing the icon can take focus and hide the panel just before this event.
+                panel.closing = visible
+                    || panel
+                        .hidden_at
+                        .is_some_and(|at| at.elapsed() < Duration::from_millis(200));
+            };
+        }
+        MouseButtonState::Up => {
+            let closing = app
+                .state::<PanelState>()
+                .0
+                .lock()
+                .is_ok_and(|mut panel| std::mem::take(&mut panel.closing));
+            if closing {
+                let _ = crate::dismiss(app, PANEL);
+            } else if show_panel(app, rect).is_err() {
+                crate::show_window(app);
             }
         }
-    });
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn area(x: f64, y: f64, width: f64, height: f64) -> Area {
+        Area {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
     #[test]
-    fn menu_preview_is_one_line_unicode_safe_and_escapes_mnemonics() {
-        assert_eq!(label("  中文\n第二行\tA&B\r\n "), "中文 第二行 A&&B");
-        assert_eq!(label(&"🦀".repeat(46)), format!("{}…", "🦀".repeat(45)));
-        assert_eq!(label("hello\0world"), "helloworld");
+    fn panel_opens_beside_the_icon_and_stays_on_screen() {
+        let screen = area(0.0, 0.0, 1440.0, 900.0);
+        assert_eq!(
+            panel_origin(area(1000.0, 0.0, 30.0, 24.0), screen),
+            (865.0, 28.0)
+        );
+        // Near the right edge, and above a bottom taskbar.
+        assert_eq!(
+            panel_origin(area(1400.0, 860.0, 30.0, 40.0), screen),
+            (1136.0, 332.0)
+        );
+        // On a second display to the left.
+        let second = area(-1920.0, 0.0, 1920.0, 1080.0);
+        assert_eq!(
+            panel_origin(area(-1919.0, 0.0, 30.0, 24.0), second),
+            (-1916.0, 28.0)
+        );
     }
 }

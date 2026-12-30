@@ -3,6 +3,8 @@ name = "clipb"
 version = "0.1.0"
 description = "A small, local-first clipboard history for macOS and Windows"
 edition = "2021"
+license = "MIT"
+repository = "https://github.com/AI4Alpha/clipb"
 rust-version = "1.88"
 
 [lib]
@@ -16,14 +18,18 @@ tauri-build = { version = "2", features = [] }
 tauri = { version = "2", features = ["tray-icon", "image-png"] }
 tauri-plugin-global-shortcut = "2"
 tauri-plugin-single-instance = "2"
-arboard = { version = "3.6", default-features = false }
+arboard = { version = "3.6", default-features = false, features = ["image-data"] }
+base64 = "0.22"
+image = { version = "0.25", default-features = false, features = ["png"] }
 rusqlite = { version = "0.37", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 blake3 = "1"
+auto-launch = "0.6"
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "libc", "NSPasteboard", "NSWorkspace", "NSRunningApplication"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "libc", "NSApplication", "NSResponder", "NSAttributedString", "NSBitmapImageRep", "NSImageRep", "NSPasteboard", "NSWorkspace", "NSRunningApplication"] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSAttributedString", "NSData", "NSDictionary", "NSError", "NSRange", "NSString"] }
 core-foundation = "0.10"
 core-graphics = { version = "0.25", features = ["elcapitan"] }
 

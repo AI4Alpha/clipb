@@ -1,7 +1,7 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "main-window",
-  "description": "Only the local main window can listen to history updates.",
-  "windows": ["main"],
+  "description": "Only the local windows can listen to history updates.",
+  "windows": ["main", "tray"],
   "permissions": ["core:event:default"]
 }
